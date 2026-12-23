@@ -29,6 +29,80 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "8f99c9f03fe81d50e7b5182b5336d6178a280d63"
           pnpm install --frozen-lockfile
+      - name: Rotate validated line 2 addresses on connection timeouts
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src-tauri/src/net.rs')
+          s = p.read_text()
+          def replace(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          helper = '''
+          use std::net::SocketAddr;
+          pub fn reorder(a: &mut [SocketAddr], turn: usize) {
+              if a.len() < 2 { return; }
+              // Start with IPv4, alternate families, keep all validated addresses.
+              let split = a.partition_point(|x| x.is_ipv6());
+              let original = a.to_vec();
+              let (v6, v4) = original.split_at(split);
+              let mut i = 0;
+              for n in 0..v4.len().max(v6.len()) {
+                  for family in [v4, v6] {
+                      if let Some(x) = family.get(n) { a[i] = *x; i += 1; }
+                  }
+              }
+              let shift = turn % a.len();
+              a.rotate_left(shift);
+          }
+          '''
+          tests = '''
+          #[test]
+          fn all_choices() {
+              for n6 in 0..=5 {
+                  for n4 in 0..=5 {
+                      let mut orig: Vec<SocketAddr> = Vec::new();
+                      for i in 1..=n6 { orig.push(format!("[2001:db8::{}]:443",i).parse().unwrap()); }
+                      for i in 1..=n4 { orig.push(format!("192.0.2.{}:443",i).parse().unwrap()); }
+                      let mut seen = std::collections::HashSet::new();
+                      for t in 0..orig.len().max(1) {
+                          let mut a = orig.clone();
+                          reorder(&mut a, t);
+                          if let Some(x) = a.first() { assert!(seen.insert(*x)); }
+                          if n4 > 0 && t == 0 { assert!(a[0].is_ipv4()); }
+                          if n4*n6 > 0 && t == 1 { assert!(a[0].is_ipv6()); }
+                          assert_eq!(a.len(), orig.len());
+                          assert!(a.iter().all(|x| orig.contains(x)));
+                      }
+                  }
+              }
+          }
+          '''
+          Path('route_test.rs').write_text(helper + tests)
+          marker = 'const CLIENT_TTL: Duration'
+          replace(marker, 'mod mobile_route {' + helper + '}\nstatic LINE2_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n' + marker)
+          replace('let addrs = if strict {', 'let mut addrs = if strict {')
+          replace('    let http = Arc::new(build_client(host, &addrs)?);', '''
+              if strict && host == "huangguoai.ai" {
+                  mobile_route::reorder(&mut addrs, LINE2_TURN.load(std::sync::atomic::Ordering::Relaxed));
+              }
+              let http = Arc::new(build_client(host, &addrs)?);''')
+          replace('    *last = Some(Instant::now());', '''
+              if reason.contains("https://huangguoai.ai/") && (reason.contains("timed out") || reason.contains("refused")) {
+                  LINE2_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+              }
+              *last = Some(Instant::now());''')
+          replace('        "dns": dns,', '''        "dns": dns,
+                  "mobile_route_v2": LINE2_TURN.load(std::sync::atomic::Ordering::Relaxed),''')
+          replace('"count": ips.len(),','''"count": ips.len(),
+                  "v4": ips.iter().filter(|ip| ip.is_ipv4()).count(),
+                  "v6": ips.iter().filter(|ip| ip.is_ipv6()).count(),''')
+          p.write_text(s)
+          PY
+          rustc --edition=2021 --test route_test.rs -o route_test
+          ./route_test
+          git diff --check
       - name: Initialize iOS Xcode project
         run: |
           pnpm tauri ios init --ci
@@ -47,7 +121,7 @@ jobs:
         run: shasum -a 256 artifacts/*.ipa > artifacts/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: HGhub-iOS-repair-candidate
+          name: HGhub-iOS-mobile-v2
           path: |
             artifacts/*.ipa
             artifacts/SHA256SUMS.txt
