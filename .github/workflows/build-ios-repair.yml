@@ -1,0 +1,55 @@
+name: Build iOS repair candidate
+
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      APPLE_DEVELOPMENT_TEAM: ABCDE12345
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: tanxxjun321/HGhub
+          ref: 8f99c9f03fe81d50e7b5182b5336d6178a280d63
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Verify source revision and install locked dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "8f99c9f03fe81d50e7b5182b5336d6178a280d63"
+          pnpm install --frozen-lockfile
+      - name: Initialize iOS Xcode project
+        run: |
+          pnpm tauri ios init --ci
+          while IFS= read -r -d '' plist; do
+            for key in UISupportedInterfaceOrientations 'UISupportedInterfaceOrientations~iphone' 'UISupportedInterfaceOrientations~ipad'; do
+              /usr/libexec/PlistBuddy -c "Delete :${key}" "$plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :${key} array" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:0 string UIInterfaceOrientationPortrait" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:1 string UIInterfaceOrientationLandscapeLeft" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:2 string UIInterfaceOrientationLandscapeRight" "$plist"
+            done
+          done < <(find src-tauri/gen/apple -name Info.plist -print0)
+      - name: Build unsigned iOS IPA
+        run: bash scripts/build-ios-unsigned.sh 1.2.1
+      - name: Record artifact hash
+        run: shasum -a 256 artifacts/*.ipa > artifacts/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HGhub-iOS-repair-candidate
+          path: |
+            artifacts/*.ipa
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 3
